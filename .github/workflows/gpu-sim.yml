@@ -1,0 +1,86 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so ci.yml builds
+# with SPECIALUT_CUDA=OFF. This builds tests/test_cuda.cu and runs it on a
+# simulated NVIDIA H100 (https://github.com/pantheongpu/pantheonsim), so the
+# CudaChooser kernels are launched and their results checked on a device. A
+# simulator cannot reproduce hardware-specific behavior or timing, so it
+# complements real-GPU testing and does not replace it.
+#
+# A wrong-architecture run can print a VirtualGPU error and still exit 0, so the
+# job also checks the output for device errors, the skip code 77, the summary
+# line and the simulator's kernel launch counters.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "specialut.hpp"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-tests:
+    name: CUDA tests (CUDA 13.5 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.5"
+
+      # The README lists nvcc 13.5; with nvcc 13.0 the values<...> parameters
+      # do not compile. 90-virtual embeds PTX only, which the simulator runs,
+      # and the simulator needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.5/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-13.5 \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            -DSPECIALUT_CUDA=ON \
+            -DSPECIALUT_NATIVE=OFF
+
+      - name: Build
+        run: cmake --build build --target SpeciaLUT_tests_cuda -j3
+
+      - name: Run the CUDA tests
+        run: |
+          rc=0
+          vgpu run --counters ./build/SpeciaLUT_tests_cuda > out.log 2> err.log || rc=$?
+          echo "--- stdout"; cat out.log
+          echo "--- stderr"; cat err.log
+          echo "exit code: $rc"
+          test "$rc" -eq 0
+          if grep -nE "VirtualGPU error|No usable CUDA device|no CUDA-capable" out.log err.log ||
+             grep -nE ": failed: |check\(s\) failed" out.log; then
+            echo "::error::the run reported a device problem, a skip or a failure"; exit 1
+          fi
+          grep -qx "All SpeciaLUT CUDA tests passed." out.log
+          grep -q "virtual GPU platform initialized: 1 x nvidia/h100" err.log
+          # 14 launches: the 8 fill specializations of the first test, 4 more
+          # fill launches, scaled<false, 20> and no_arguments<2>
+          launches=$(grep -c "^\[vgpu\]\[counters\] " err.log || true)
+          kernels=$(grep "^\[vgpu\]\[counters\] " err.log | awk '{print $2}' | sort -u | wc -l)
+          echo "kernel launches recorded by the simulator: $launches, distinct kernels: $kernels"
+          test "$launches" -eq 14
+          test "$kernels" -eq 10
+          test "$(grep -E "^\[vgpu\]\[counters\] \S*4fillI\S* +grid=8x1x1 +block=128x1x1$" err.log | awk '{print $2}' | sort -u | wc -l)" -eq 8
